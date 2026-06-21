@@ -24,33 +24,92 @@ using std_msgs::msg::Float32MultiArray;
 
 namespace {
 
-	visualization_msgs::msg::Marker makePersonMarker(std::string const& ref, int32_t id, float x, float y, float radius, double lifetime_sec = 0.5)
+	visualization_msgs::msg::Marker makePersonMarker(
+		std::string const& ref,
+		int32_t id,
+		float x,
+		float y,
+		float radius,
+		float height,
+		float z,
+		double lifetime_sec = 0.5)
 	{
 		visualization_msgs::msg::Marker ret{};
 		ret.header.frame_id = ref;
 		ret.id = id;
 		ret.type = visualization_msgs::msg::Marker::CYLINDER;
 		ret.action = visualization_msgs::msg::Marker::ADD;
-
-		// Offset cylinder center toward the robot/lidar, so the detected legs
-		// are on the far edge of the cylinder (safety buffer toward robot)
-		float dist = sqrtf(x*x + y*y);
-		if (dist > 0.001f) {
-			ret.pose.position.x = x - (x / dist) * radius;
-			ret.pose.position.y = y - (y / dist) * radius;
-		} else {
-			ret.pose.position.x = x;
-			ret.pose.position.y = y;
-		}
+		ret.pose.position.x = x;
+		ret.pose.position.y = y;
+		ret.pose.position.z = z;
 
 		ret.pose.orientation.w = 1.0;
 		ret.scale.x = 2.0f*radius;
 		ret.scale.y = 2.0f*radius;
-		ret.scale.z = 1.5f;
+		ret.scale.z = height;
+		ret.color.r = 0.0f;
+		ret.color.g = 0.25f;
+		ret.color.b = 1.0f;
+		ret.color.a = 0.5f;
+		ret.lifetime.sec = static_cast<int32_t>(lifetime_sec);
+		ret.lifetime.nanosec = static_cast<uint32_t>((lifetime_sec - ret.lifetime.sec) * 1e9);
+		return ret;
+	}
+
+	visualization_msgs::msg::Marker makeSafetyMarker(
+		std::string const& ref,
+		int32_t id,
+		float x,
+		float y,
+		float radius,
+		float height,
+		float z,
+		double lifetime_sec = 0.5)
+	{
+		visualization_msgs::msg::Marker ret{};
+		ret.header.frame_id = ref;
+		ret.id = id;
+		ret.type = visualization_msgs::msg::Marker::LINE_LIST;
+		ret.action = visualization_msgs::msg::Marker::ADD;
+		ret.pose.position.x = x;
+		ret.pose.position.y = y;
+		ret.pose.position.z = z;
+		ret.pose.orientation.w = 1.0;
+		ret.scale.x = 0.035f;
 		ret.color.r = 1.0f;
 		ret.color.g = 0.0f;
 		ret.color.b = 0.0f;
-		ret.color.a = 0.5f;
+		ret.color.a = 1.0f;
+
+		auto add_point = [&](float px, float py, float pz) {
+			auto& point = ret.points.emplace_back();
+			point.x = px;
+			point.y = py;
+			point.z = pz;
+		};
+
+		constexpr int segments = 48;
+		float bottom = -height / 2.0f;
+		float top = height / 2.0f;
+		for (int i = 0; i < segments; i ++) {
+			float a0 = M_TAU * static_cast<float>(i) / static_cast<float>(segments);
+			float a1 = M_TAU * static_cast<float>(i + 1) / static_cast<float>(segments);
+			float x0 = radius * cosf(a0);
+			float y0 = radius * sinf(a0);
+			float x1 = radius * cosf(a1);
+			float y1 = radius * sinf(a1);
+
+			add_point(x0, y0, bottom);
+			add_point(x1, y1, bottom);
+			add_point(x0, y0, top);
+			add_point(x1, y1, top);
+
+			if (i % 8 == 0) {
+				add_point(x0, y0, bottom);
+				add_point(x0, y0, top);
+			}
+		}
+
 		ret.lifetime.sec = static_cast<int32_t>(lifetime_sec);
 		ret.lifetime.nanosec = static_cast<uint32_t>((lifetime_sec - ret.lifetime.sec) * 1e9);
 		return ret;
@@ -198,6 +257,12 @@ class LaserModelHost : public rclcpp::Node {
 	std::shared_ptr<rclcpp::Publisher<MarkerArray>> m_pubMarker{};
 	std::shared_ptr<rclcpp::Publisher<Float32MultiArray>> m_pubDistance{};
 
+	float m_minDetectionDistance{};
+	float m_markerRadius{};
+	float m_safetyMarkerRadius{};
+	float m_markerHeight{};
+	float m_markerZ{};
+
 	static void OrtRosLogging(
 		void* param, OrtLoggingLevel severity,
 		const char* category, const char* logid, const char* code_location, const char* message)
@@ -211,13 +276,22 @@ class LaserModelHost : public rclcpp::Node {
 	void onLaserScan(sensor_msgs::msg::LaserScan const& msg)
 	{
 		auto people = m_model->infer(msg);
+		std::vector<LaserModel::Person> filtered_people;
+		filtered_people.reserve(people.size());
+
+		for (auto const& p : people) {
+			float distance = sqrtf(p[1]*p[1] + p[2]*p[2]);
+			if (distance >= m_minDetectionDistance) {
+				filtered_people.emplace_back(p);
+			}
+		}
 
 		{
 			auto out = std::make_unique<PersonDetectionList>();
 			out->header = msg.header;
 
-			for (size_t i = 0; i < people.size(); i ++) {
-				auto& p = people[i];
+			for (size_t i = 0; i < filtered_people.size(); i ++) {
+				auto& p = filtered_people[i];
 
 				PersonDetection det;
 				det.type = PersonDetection::TYPE_UNSPECIFIED;
@@ -235,9 +309,10 @@ class LaserModelHost : public rclcpp::Node {
 			auto out = std::make_unique<MarkerArray>();
 
 			// Don't use DELETEALL - let markers expire via lifetime instead to reduce flickering
-			for (size_t i = 0; i < people.size(); i ++) {
-				auto& p = people[i];
-				out->markers.emplace_back(makePersonMarker(msg.header.frame_id, 1+i, p[1], p[2], 0.3f, 1.0));
+			for (size_t i = 0; i < filtered_people.size(); i ++) {
+				auto& p = filtered_people[i];
+				out->markers.emplace_back(makePersonMarker(msg.header.frame_id, 1+i*2, p[1], p[2], m_markerRadius, m_markerHeight, m_markerZ, 1.0));
+				out->markers.emplace_back(makeSafetyMarker(msg.header.frame_id, 2+i*2, p[1], p[2], m_safetyMarkerRadius, m_markerHeight, m_markerZ, 1.0));
 			}
 
 			if (!out->markers.empty()) {
@@ -250,11 +325,11 @@ class LaserModelHost : public rclcpp::Node {
 			auto out = std::make_unique<Float32MultiArray>();
 			out->layout.dim.resize(1);
 			out->layout.dim[0].label = "distances";
-			out->layout.dim[0].size = people.size();
-			out->layout.dim[0].stride = people.size();
+			out->layout.dim[0].size = filtered_people.size();
+			out->layout.dim[0].stride = filtered_people.size();
 
-			for (size_t i = 0; i < people.size(); i ++) {
-				auto& p = people[i];
+			for (size_t i = 0; i < filtered_people.size(); i ++) {
+				auto& p = filtered_people[i];
 				float distance = sqrtf(p[1]*p[1] + p[2]*p[2]);
 				out->data.push_back(distance);
 			}
@@ -279,6 +354,11 @@ public:
 		auto far      = declare_parameter<float>("scan_far",        10.0f);
 		auto thresh   = declare_parameter<float>("score_threshold", 0.937660f);
 		auto use_cuda = declare_parameter<bool>("use_cuda",         true);
+		m_minDetectionDistance = declare_parameter<float>("min_detection_distance", 0.8f);
+		m_markerRadius = declare_parameter<float>("marker_radius", 0.3f);
+		m_safetyMarkerRadius = declare_parameter<float>("safety_marker_radius", 1.0f);
+		m_markerHeight = declare_parameter<float>("marker_height", 1.5f);
+		m_markerZ = declare_parameter<float>("marker_z", -(m_markerHeight / 2.0f - 0.17f));
 
 		RCLCPP_DEBUG(get_logger(), "near=%f far=%f", near, far);
 
@@ -286,7 +366,7 @@ public:
 
 		using std::placeholders::_1;
 		m_sub = create_subscription<sensor_msgs::msg::LaserScan>(
-			laser_topic, 10, std::bind(&LaserModelHost::onLaserScan, this, _1)
+			laser_topic, rclcpp::SensorDataQoS(), std::bind(&LaserModelHost::onLaserScan, this, _1)
 		);
 
 		m_pubOutput = create_publisher<PersonDetectionList>(output_topic, 10);
